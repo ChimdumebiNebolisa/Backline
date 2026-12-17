@@ -318,6 +318,10 @@ func (e *execution) runRollback(ctx context.Context) {
 	freshBase, err := e.startRole(ctx, "base")
 	e.base = freshBase
 	if err != nil {
+		if ctx.Err() != nil {
+			// startRole already recorded the interruption and registered any created containers.
+			return
+		}
 		if components.IsOperational(err) {
 			e.evidence.RollbackUncertaintyReasons = append(e.evidence.RollbackUncertaintyReasons, model.ReasonOrchestrationError)
 		} else {
