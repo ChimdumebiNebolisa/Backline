@@ -244,11 +244,16 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 				execution.OperationalFailure = true
 			} else {
 				execution.ProjectFailure = true
-				if classification == "mixed" {
+				failure, identified := components.AsComponentFailure(err)
+				switch {
+				case stage == "base_with_candidate_control" && identified && failure.Role == "candidate":
+					// The candidate must stay available to complete the second base control.
+					e.addUncertainty(model.ReasonRequiredComponentExited, true, false)
+				case classification == "mixed":
 					e.evidence.MixedFailureReasons = append(e.evidence.MixedFailureReasons, model.ReasonRequiredComponentExited)
-				} else if classification == "rollback" {
+				case classification == "rollback":
 					e.evidence.RollbackFailureReasons = append(e.evidence.RollbackFailureReasons, model.ReasonRequiredComponentExited)
-				} else if failure, ok := components.AsComponentFailure(err); ok && stage == "candidate_control" && failure.Role == "base" {
+				case stage == "candidate_control" && identified && failure.Role == "base":
 					e.evidence.MixedFailureReasons = append(e.evidence.MixedFailureReasons, model.ReasonBaseLostReadiness)
 				}
 			}
