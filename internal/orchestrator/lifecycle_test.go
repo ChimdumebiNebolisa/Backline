@@ -19,12 +19,16 @@ import (
 
 func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		cancel     bool
-		inspection string
-		inspectErr error
-		status     model.VerdictStatus
-		reason     model.ReasonCode
+		name              string
+		cancel            bool
+		inspection        string
+		inspectErr        error
+		cutoverIncomplete bool
+		trafficIncomplete bool
+		mutationMissing   bool
+		priorReason       model.ReasonCode
+		status            model.VerdictStatus
+		reason            model.ReasonCode
 	}{
 		{
 			name: "interrupted while waiting for health", cancel: true,
@@ -34,6 +38,22 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		{
 			name: "fresh base exited", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
 			status: model.VerdictFail, reason: model.ReasonBaseRestartFailed,
+		},
+		{
+			name: "fresh base exited after failed cutover", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			cutoverIncomplete: true, trafficIncomplete: true, mutationMissing: true,
+			priorReason: model.ReasonCandidateOnlyHookFailed,
+			status:      model.VerdictInconclusive, reason: model.ReasonBaseRestartFailed,
+		},
+		{
+			name: "fresh base exited after partial candidate traffic", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			trafficIncomplete: true, priorReason: model.ReasonCandidateTrafficIncomplete,
+			status: model.VerdictInconclusive, reason: model.ReasonBaseRestartFailed,
+		},
+		{
+			name: "fresh base exited without a mutating scenario", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			mutationMissing: true, priorReason: model.ReasonNoCandidateMutationScenarioRan,
+			status: model.VerdictInconclusive, reason: model.ReasonBaseRestartFailed,
 		},
 		{
 			name: "Docker inspection failed", inspectErr: errors.New("Docker unavailable"),
@@ -69,10 +89,20 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 				imageRefs: map[string]map[string]string{"base": {"api": "base-image"}},
 				machine:   &StateMachine{current: StateRollback},
 			}
+			e.evidence.CandidateOnlyCompleted = !test.cutoverIncomplete
+			e.evidence.CandidateTrafficCompleted = !test.trafficIncomplete
+			e.evidence.CandidateMutationRan = !test.mutationMissing
+			var wantReasons []model.ReasonCode
+			if test.priorReason != "" {
+				e.evidence.RollbackUncertaintyReasons = []model.ReasonCode{test.priorReason}
+				wantReasons = append(wantReasons, test.priorReason)
+			}
+			wantReasons = append(wantReasons, test.reason)
+
 			e.runRollback(ctx)
 			got := verdicts.Classify(e.evidence).Rollback
-			if got.Status != test.status || !slices.Equal(got.ReasonCodes, []model.ReasonCode{test.reason}) {
-				t.Fatalf("rollback = %s %v, want %s [%s]", got.Status, got.ReasonCodes, test.status, test.reason)
+			if got.Status != test.status || !slices.Equal(got.ReasonCodes, wantReasons) {
+				t.Fatalf("rollback = %s %v, want %s %v", got.Status, got.ReasonCodes, test.status, wantReasons)
 			}
 		})
 	}
