@@ -327,10 +327,14 @@ func (e *execution) runRollback(ctx context.Context) {
 			// startRole already recorded the interruption and registered any created containers.
 			return
 		}
-		if components.IsOperational(err) {
+		switch {
+		case components.IsOperational(err):
 			e.evidence.RollbackUncertaintyReasons = append(e.evidence.RollbackUncertaintyReasons, model.ReasonOrchestrationError)
-		} else {
+		case e.evidence.CandidateOnlyCompleted && e.evidence.CandidateTrafficCompleted && e.evidence.CandidateMutationRan:
 			e.evidence.RollbackFailureReasons = append(e.evidence.RollbackFailureReasons, model.ReasonBaseRestartFailed)
+		default:
+			// The restart is diagnostic until cutover and representative traffic are complete.
+			e.evidence.RollbackUncertaintyReasons = append(e.evidence.RollbackUncertaintyReasons, model.ReasonBaseRestartFailed)
 		}
 		return
 	}
