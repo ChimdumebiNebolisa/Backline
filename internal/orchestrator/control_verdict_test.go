@@ -19,20 +19,39 @@ import (
 	"github.com/ChimdumebiNebolisa/Backline/internal/workloads"
 )
 
-func TestMixedVerdictWhenComponentExitsAfterScenario(t *testing.T) {
+func TestScenarioComponentCheckAttribution(t *testing.T) {
 	command, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name       string
-		stage      string
-		exitedRole string
-		want       model.VerdictStatus
+		name           string
+		stage          string
+		classification string
+		exitedRole     string
+		interrupt      bool
+		want           model.VerdictStatus
 	}{
-		{"candidate exits during second base control", "base_with_candidate_control", "candidate", model.VerdictInconclusive},
-		{"base exits during second base control", "base_with_candidate_control", "base", model.VerdictFail},
-		{"candidate exits during coexistence", "coexistence", "candidate", model.VerdictFail},
+		{
+			name: "candidate exits during second base control", stage: "base_with_candidate_control",
+			classification: "mixed", exitedRole: "candidate", want: model.VerdictInconclusive,
+		},
+		{
+			name: "base exits during second base control", stage: "base_with_candidate_control",
+			classification: "mixed", exitedRole: "base", want: model.VerdictFail,
+		},
+		{
+			name: "candidate exits during coexistence", stage: "coexistence",
+			classification: "mixed", exitedRole: "candidate", want: model.VerdictFail,
+		},
+		{
+			name: "interrupted coexistence readiness check", stage: "coexistence",
+			classification: "mixed", interrupt: true, want: model.VerdictInconclusive,
+		},
+		{
+			name: "interrupted rollback readiness check", stage: "rollback",
+			classification: "rollback", interrupt: true, want: model.VerdictInconclusive,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -45,8 +64,17 @@ func TestMixedVerdictWhenComponentExitsAfterScenario(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			docker := dockerops.New(inspectExitedComponent{container: tc.exitedRole})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runner := scenarioInspectRunner{exited: tc.exitedRole}
 			service := config.Component{Name: "api", Run: config.ComponentRun{Readiness: config.Readiness{Type: "docker-health"}}}
+			base := components.Instance{Role: "base", Container: "base", Component: service}
+			if tc.interrupt {
+				runner.cancel = cancel
+				base.Component.Run.Readiness = config.Readiness{Type: "http", Path: "/ready"}
+				base.Endpoint = &components.Endpoint{Host: "127.0.0.1", Port: 1, Scheme: "http"}
+			}
+			docker := dockerops.New(runner)
 			e := execution{
 				owner:        &Orchestrator{docker: docker, components: components.New(docker)},
 				preparation:  &preflight.Preparation{BaseWorktree: root, CandidateWorktree: root},
@@ -54,7 +82,7 @@ func TestMixedVerdictWhenComponentExitsAfterScenario(t *testing.T) {
 				workloads:    workloads.New(processrun.NewRunner(), session),
 				scenarioRoot: filepath.Join(root, "scenarios"),
 				shared:       compose.Environment{ContainerIDs: map[string]string{"db": "shared"}},
-				base:         []components.Instance{{Role: "base", Container: "base", Component: service}},
+				base:         []components.Instance{base},
 				candidate:    []components.Instance{{Role: "candidate", Container: "candidate", Component: service}},
 			}
 			scenario := config.Scenario{
@@ -65,34 +93,50 @@ func TestMixedVerdictWhenComponentExitsAfterScenario(t *testing.T) {
 				}},
 			}
 
-			stage := e.runScenarioStage(context.Background(), tc.stage, []config.Scenario{scenario}, "mixed")
+			stage := e.runScenarioStage(ctx, tc.stage, []config.Scenario{scenario}, tc.classification)
 			if len(e.steps) != 1 || e.steps[0].Outcome != model.StagePass {
 				t.Fatalf("expected passing workload, got %+v", e.steps)
 			}
-			if stage.Passed || !stage.ProjectFailure || stage.OperationalFailure {
-				t.Fatalf("expected a component failure during the stage, got %+v", stage)
+			result := verdicts.Classify(e.evidence)
+			got := result.Mixed
+			if tc.classification == "rollback" {
+				got = result.Rollback
 			}
-			got := verdicts.Classify(e.evidence).Mixed
-			if got.Status != tc.want || len(got.ReasonCodes) != 1 || got.ReasonCodes[0] != model.ReasonRequiredComponentExited {
-				t.Fatalf("mixed verdict = %+v, want %s with REQUIRED_COMPONENT_EXITED", got, tc.want)
+			if got.Status != tc.want {
+				t.Fatalf("%s verdict = %+v, want %s", tc.classification, got, tc.want)
+			}
+			wantProjectFailure := !tc.interrupt
+			if stage.Passed || stage.OperationalFailure || stage.ProjectFailure != wantProjectFailure || stage.Incomplete != tc.interrupt {
+				t.Fatalf("unexpected stage result: %+v", stage)
+			}
+			if tc.interrupt {
+				if len(e.stages) != 1 || e.stages[0].Outcome != model.StageIncomplete || len(e.stages[0].ReasonCodes) != 1 || e.stages[0].ReasonCodes[0] != model.ReasonInterrupted {
+					t.Fatalf("expected an interrupted stage, got %+v", e.stages)
+				}
+			} else if len(got.ReasonCodes) != 1 || got.ReasonCodes[0] != model.ReasonRequiredComponentExited {
+				t.Fatalf("verdict = %+v, want REQUIRED_COMPONENT_EXITED", got)
 			}
 		})
 	}
 }
 
-type inspectExitedComponent struct {
-	container string
+type scenarioInspectRunner struct {
+	exited string
+	cancel context.CancelFunc
 }
 
-func (r inspectExitedComponent) Run(_ context.Context, command processrun.Command) processrun.Result {
+func (r scenarioInspectRunner) Run(_ context.Context, command processrun.Command) processrun.Result {
 	return processrun.Result{Err: fmt.Errorf("unexpected command %s %v", command.Name, command.Args)}
 }
 
-func (r inspectExitedComponent) Output(_ context.Context, _, name string, args ...string) ([]byte, error) {
+func (r scenarioInspectRunner) Output(_ context.Context, _, name string, args ...string) ([]byte, error) {
 	if name != "docker" || len(args) != 2 || args[0] != "inspect" {
 		return nil, fmt.Errorf("unexpected command %s %v", name, args)
 	}
-	if args[1] == r.container {
+	if args[1] == "base" && r.cancel != nil {
+		r.cancel()
+	}
+	if args[1] == r.exited {
 		return []byte(`[{"State":{"Running":false,"ExitCode":1}}]`), nil
 	}
 	return []byte(`[{"State":{"Running":true,"Health":{"Status":"healthy"}}}]`), nil
