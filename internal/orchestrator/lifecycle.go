@@ -238,6 +238,10 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 		}
 		if err := e.owner.components.Check(ctx, e.allInstances()); err != nil {
 			execution.Passed = false
+			if ctx.Err() != nil {
+				execution.Incomplete = true
+				break
+			}
 			e.captureInspect(ctx, e.allInstances(), stage)
 			if components.IsOperational(err) {
 				e.addOperational(stage, err)
