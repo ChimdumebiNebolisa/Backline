@@ -9,6 +9,7 @@ import (
 	"github.com/ChimdumebiNebolisa/Backline/internal/artifacts"
 	"github.com/ChimdumebiNebolisa/Backline/internal/cleanup"
 	"github.com/ChimdumebiNebolisa/Backline/internal/components"
+	"github.com/ChimdumebiNebolisa/Backline/internal/compose"
 	"github.com/ChimdumebiNebolisa/Backline/internal/config"
 	"github.com/ChimdumebiNebolisa/Backline/internal/dockerops"
 	"github.com/ChimdumebiNebolisa/Backline/internal/model"
@@ -23,6 +24,8 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		cancel            bool
 		inspection        string
 		inspectErr        error
+		sharedUnhealthy   bool
+		sharedInspectErr  error
 		cutoverIncomplete bool
 		trafficIncomplete bool
 		mutationMissing   bool
@@ -38,6 +41,16 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		{
 			name: "fresh base exited", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
 			status: model.VerdictFail, reason: model.ReasonBaseRestartFailed,
+		},
+		{
+			name: "fresh base exited after shared service stopped", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			sharedUnhealthy: true,
+			status:          model.VerdictInconclusive, reason: model.ReasonSharedEnvironmentFailed,
+		},
+		{
+			name: "fresh base exited when shared service could not be inspected", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			sharedInspectErr: errors.New("shared service inspection unavailable"),
+			status:           model.VerdictInconclusive, reason: model.ReasonSharedEnvironmentFailed,
 		},
 		{
 			name: "fresh base exited after failed cutover", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
@@ -64,7 +77,16 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			docker := dockerops.New(&rollbackReadinessRunner{
-				inspect: func() ([]byte, error) {
+				inspect: func(container string) ([]byte, error) {
+					if container == "shared-db" {
+						if test.sharedInspectErr != nil {
+							return nil, test.sharedInspectErr
+						}
+						if test.sharedUnhealthy {
+							return []byte(`[{"State":{"Running":false}}]`), nil
+						}
+						return []byte(`[{"State":{"Running":true,"Health":{"Status":"healthy"}}}]`), nil
+					}
 					if test.cancel {
 						cancel()
 					}
@@ -88,6 +110,7 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 				registry:  cleanup.NewRegistry(session.RunID),
 				imageRefs: map[string]map[string]string{"base": {"api": "base-image"}},
 				machine:   &StateMachine{current: StateRollback},
+				shared:    compose.Environment{ContainerIDs: map[string]string{"db": "shared-db"}},
 			}
 			e.evidence.CandidateOnlyCompleted = !test.cutoverIncomplete
 			e.evidence.CandidateTrafficCompleted = !test.trafficIncomplete
@@ -100,16 +123,20 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 			wantReasons = append(wantReasons, test.reason)
 
 			e.runRollback(ctx)
-			got := verdicts.Classify(e.evidence).Rollback
+			result := verdicts.Classify(e.evidence)
+			got := result.Rollback
 			if got.Status != test.status || !slices.Equal(got.ReasonCodes, wantReasons) {
 				t.Fatalf("rollback = %s %v, want %s %v", got.Status, got.ReasonCodes, test.status, wantReasons)
+			}
+			if test.reason == model.ReasonSharedEnvironmentFailed && (result.ExitCode != model.ExitOrchestrationError || len(e.operational) != 1) {
+				t.Fatalf("expected shared-service operational error, got exit %d and errors %v", result.ExitCode, e.operational)
 			}
 		})
 	}
 }
 
 type rollbackReadinessRunner struct {
-	inspect func() ([]byte, error)
+	inspect func(container string) ([]byte, error)
 }
 
 func (r *rollbackReadinessRunner) Run(_ context.Context, cmd processrun.Command) processrun.Result {
@@ -120,6 +147,6 @@ func (r *rollbackReadinessRunner) Run(_ context.Context, cmd processrun.Command)
 	return result
 }
 
-func (r *rollbackReadinessRunner) Output(_ context.Context, _, _ string, _ ...string) ([]byte, error) {
-	return r.inspect()
+func (r *rollbackReadinessRunner) Output(_ context.Context, _, _ string, args ...string) ([]byte, error) {
+	return r.inspect(args[1])
 }
