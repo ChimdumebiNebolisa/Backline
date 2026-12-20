@@ -335,6 +335,16 @@ func (e *execution) runRollback(ctx context.Context) {
 		case components.IsOperational(err):
 			e.evidence.RollbackUncertaintyReasons = append(e.evidence.RollbackUncertaintyReasons, model.ReasonOrchestrationError)
 		case e.evidence.CandidateOnlyCompleted && e.evidence.CandidateTrafficCompleted && e.evidence.CandidateMutationRan:
+			// Attribute the restart failure only while shared services remain healthy.
+			if sharedErr := e.sharedHealth(ctx); sharedErr != nil {
+				if ctx.Err() != nil {
+					e.addUncertainty(model.ReasonInterrupted, false, true)
+				} else {
+					e.addOperational("base_restart", sharedErr)
+					e.addUncertainty(model.ReasonSharedEnvironmentFailed, false, true)
+				}
+				return
+			}
 			e.evidence.RollbackFailureReasons = append(e.evidence.RollbackFailureReasons, model.ReasonBaseRestartFailed)
 		default:
 			// The restart is diagnostic until cutover and representative traffic are complete.
