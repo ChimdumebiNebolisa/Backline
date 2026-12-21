@@ -19,7 +19,7 @@ import (
 	"github.com/ChimdumebiNebolisa/Backline/internal/workloads"
 )
 
-func TestScenarioComponentCheckAttribution(t *testing.T) {
+func TestScenarioFailureAttribution(t *testing.T) {
 	command, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +30,8 @@ func TestScenarioComponentCheckAttribution(t *testing.T) {
 		classification string
 		exitedRole     string
 		interrupt      bool
+		workloadFails  bool
+		sharedStops    bool
 		want           model.VerdictStatus
 	}{
 		{
@@ -43,6 +45,18 @@ func TestScenarioComponentCheckAttribution(t *testing.T) {
 		{
 			name: "candidate exits during coexistence", stage: "coexistence",
 			classification: "mixed", exitedRole: "candidate", want: model.VerdictFail,
+		},
+		{
+			name: "coexistence workload fails while shared service stops", stage: "coexistence",
+			classification: "mixed", workloadFails: true, sharedStops: true, want: model.VerdictInconclusive,
+		},
+		{
+			name: "rollback workload fails while shared service stops", stage: "rollback",
+			classification: "rollback", workloadFails: true, sharedStops: true, want: model.VerdictInconclusive,
+		},
+		{
+			name: "rollback workload fails with healthy shared service", stage: "rollback",
+			classification: "rollback", workloadFails: true, want: model.VerdictFail,
 		},
 		{
 			name: "interrupted coexistence readiness check", stage: "coexistence",
@@ -66,7 +80,7 @@ func TestScenarioComponentCheckAttribution(t *testing.T) {
 			})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			runner := scenarioInspectRunner{exited: tc.exitedRole}
+			runner := &scenarioInspectRunner{exited: tc.exitedRole, sharedStops: tc.sharedStops}
 			service := config.Component{Name: "api", Run: config.ComponentRun{Readiness: config.Readiness{Type: "docker-health"}}}
 			base := components.Instance{Role: "base", Container: "base", Component: service}
 			if tc.interrupt {
@@ -85,17 +99,23 @@ func TestScenarioComponentCheckAttribution(t *testing.T) {
 				base:         []components.Instance{base},
 				candidate:    []components.Instance{{Role: "candidate", Container: "candidate", Component: service}},
 			}
+			workloadArgs := []string{command, "-test.run=^$"}
+			wantStepOutcome := model.StagePass
+			if tc.workloadFails {
+				workloadArgs = append(workloadArgs, "-test.count=invalid")
+				wantStepOutcome = model.StageFail
+			}
 			scenario := config.Scenario{
-				Name:   "passing workload",
+				Name:   "compatibility workload",
 				Repeat: 1,
 				Steps: []config.Step{{
-					Name: "pass", Command: []string{command, "-test.run=^$"}, CWDRevision: "base", TimeoutSeconds: 20,
+					Name: "probe", Command: workloadArgs, CWDRevision: "base", TimeoutSeconds: 20,
 				}},
 			}
 
 			stage := e.runScenarioStage(ctx, tc.stage, []config.Scenario{scenario}, tc.classification)
-			if len(e.steps) != 1 || e.steps[0].Outcome != model.StagePass {
-				t.Fatalf("expected passing workload, got %+v", e.steps)
+			if len(e.steps) != 1 || e.steps[0].Outcome != wantStepOutcome {
+				t.Fatalf("expected workload outcome %s, got %+v", wantStepOutcome, e.steps)
 			}
 			result := verdicts.Classify(e.evidence)
 			got := result.Mixed
@@ -105,36 +125,54 @@ func TestScenarioComponentCheckAttribution(t *testing.T) {
 			if got.Status != tc.want {
 				t.Fatalf("%s verdict = %+v, want %s", tc.classification, got, tc.want)
 			}
-			wantProjectFailure := !tc.interrupt
-			if stage.Passed || stage.OperationalFailure || stage.ProjectFailure != wantProjectFailure || stage.Incomplete != tc.interrupt {
+			wantProjectFailure := !tc.interrupt && !tc.sharedStops
+			if stage.Passed || stage.OperationalFailure != tc.sharedStops || stage.ProjectFailure != wantProjectFailure || stage.Incomplete != tc.interrupt {
 				t.Fatalf("unexpected stage result: %+v", stage)
+			}
+			wantReason := model.ReasonRequiredComponentExited
+			if tc.workloadFails {
+				wantReason = stageReason(tc.stage)
+			}
+			if tc.sharedStops {
+				wantReason = model.ReasonSharedEnvironmentFailed
+				if result.ExitCode != model.ExitOrchestrationError || len(e.operational) != 1 {
+					t.Fatalf("expected one shared-service operational error, got exit %d and %v", result.ExitCode, e.operational)
+				}
 			}
 			if tc.interrupt {
 				if len(e.stages) != 1 || e.stages[0].Outcome != model.StageIncomplete || len(e.stages[0].ReasonCodes) != 1 || e.stages[0].ReasonCodes[0] != model.ReasonInterrupted {
 					t.Fatalf("expected an interrupted stage, got %+v", e.stages)
 				}
-			} else if len(got.ReasonCodes) != 1 || got.ReasonCodes[0] != model.ReasonRequiredComponentExited {
-				t.Fatalf("verdict = %+v, want REQUIRED_COMPONENT_EXITED", got)
+			} else if len(got.ReasonCodes) != 1 || got.ReasonCodes[0] != wantReason {
+				t.Fatalf("verdict = %+v, want %s", got, wantReason)
 			}
 		})
 	}
 }
 
 type scenarioInspectRunner struct {
-	exited string
-	cancel context.CancelFunc
+	exited       string
+	cancel       context.CancelFunc
+	sharedStops  bool
+	sharedChecks int
 }
 
 func (r scenarioInspectRunner) Run(_ context.Context, command processrun.Command) processrun.Result {
 	return processrun.Result{Err: fmt.Errorf("unexpected command %s %v", command.Name, command.Args)}
 }
 
-func (r scenarioInspectRunner) Output(_ context.Context, _, name string, args ...string) ([]byte, error) {
+func (r *scenarioInspectRunner) Output(_ context.Context, _, name string, args ...string) ([]byte, error) {
 	if name != "docker" || len(args) != 2 || args[0] != "inspect" {
 		return nil, fmt.Errorf("unexpected command %s %v", name, args)
 	}
 	if args[1] == "base" && r.cancel != nil {
 		r.cancel()
+	}
+	if args[1] == "shared" {
+		r.sharedChecks++
+		if r.sharedStops && r.sharedChecks > 1 {
+			return []byte(`[{"State":{"Running":false}}]`), nil
+		}
 	}
 	if args[1] == r.exited {
 		return []byte(`[{"State":{"Running":false,"ExitCode":1}}]`), nil

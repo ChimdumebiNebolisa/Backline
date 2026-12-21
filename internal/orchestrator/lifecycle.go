@@ -218,10 +218,24 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 		if result.Outcome != model.StagePass {
 			execution.Passed = false
 			if result.Outcome == model.StageFail {
+				mixed, rollback := classification == "mixed", classification == "rollback"
+				if mixed || rollback {
+					// Shared services may have lost health while the workload ran.
+					if err := e.sharedHealth(ctx); err != nil {
+						if ctx.Err() != nil {
+							execution.Incomplete = true
+						} else {
+							e.addOperational(stage, err)
+							e.addUncertainty(model.ReasonSharedEnvironmentFailed, mixed, rollback)
+							execution.OperationalFailure = true
+						}
+						break
+					}
+				}
 				execution.ProjectFailure = true
-				if classification == "mixed" {
+				if mixed {
 					e.evidence.MixedFailureReasons = append(e.evidence.MixedFailureReasons, stageReason(stage))
-				} else if classification == "rollback" {
+				} else if rollback {
 					e.evidence.RollbackFailureReasons = append(e.evidence.RollbackFailureReasons, stageReason(stage))
 				}
 			}
