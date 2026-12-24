@@ -86,27 +86,32 @@ func (r *Registry) Cleanup(ctx context.Context, retain bool, observers ...func(s
 		}
 		return model.CleanupResult{Status: model.StageSkipped, ReasonCodes: []model.ReasonCode{model.ReasonNone}, Remaining: remaining}
 	}
-	failed := false
+	removeErrors := make([]error, len(resources))
 	for index := len(resources) - 1; index >= 0; index-- {
 		resource := resources[index]
 		observe("removing " + resource.Kind + ":" + resource.ID)
-		if err := resource.Remove(ctx); err != nil {
-			failed = true
-			remaining = append(remaining, resource.Kind+":"+resource.ID+" remove failed: "+err.Error()+" | "+resource.ManualCommand)
+		removeErrors[index] = resource.Remove(ctx)
+	}
+
+	// A later sweep can remove a resource that survived its individual removal.
+	for index := len(resources) - 1; index >= 0; index-- {
+		resource := resources[index]
+		exists, err := resource.Exists(ctx)
+		identity := resource.Kind + ":" + resource.ID
+		if err == nil && !exists {
+			observe("verified " + identity)
 			continue
 		}
-		exists, err := resource.Exists(ctx)
-		observe("verified " + resource.Kind + ":" + resource.ID)
-		if err != nil || exists {
-			failed = true
-			message := resource.Kind + ":" + resource.ID + " remains"
-			if err != nil {
-				message += ": " + err.Error()
-			}
-			remaining = append(remaining, message+" | "+resource.ManualCommand)
+		message := identity + " remains"
+		if err != nil {
+			message = identity + " removal could not be verified: " + err.Error()
 		}
+		if removeErr := removeErrors[index]; removeErr != nil {
+			message += " | remove failed: " + removeErr.Error()
+		}
+		remaining = append(remaining, message+" | "+resource.ManualCommand)
 	}
-	if failed {
+	if len(remaining) > 0 {
 		return model.CleanupResult{Status: model.StageError, ReasonCodes: []model.ReasonCode{model.ReasonCleanupFailed}, Remaining: remaining}
 	}
 	return model.CleanupResult{Status: model.StagePass, ReasonCodes: []model.ReasonCode{model.ReasonNone}}
