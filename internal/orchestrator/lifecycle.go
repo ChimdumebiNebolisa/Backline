@@ -485,7 +485,8 @@ func (e *execution) registerContainer(id string) {
 
 func (e *execution) registerRunLabeledResources() {
 	label := dockerops.LabelRunID + "=" + e.session.RunID
-	for _, kind := range []string{"container", "image"} {
+	// Cleanup runs in reverse registration order, so remove containers before their images.
+	for _, kind := range []string{"image", "container"} {
 		resourceKind := kind
 		_ = e.registry.Register(cleanup.Resource{
 			Kind: "docker-" + resourceKind + "-label", ID: label,
