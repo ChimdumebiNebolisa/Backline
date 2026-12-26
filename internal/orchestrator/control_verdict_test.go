@@ -179,3 +179,60 @@ func (r *scenarioInspectRunner) Output(_ context.Context, _, name string, args .
 	}
 	return []byte(`[{"State":{"Running":true,"Health":{"Status":"healthy"}}}]`), nil
 }
+
+func TestBaseControlReadinessOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stage     string
+		interrupt bool
+		exited    string
+		want      model.StageOutcome
+		reason    model.ReasonCode
+	}{
+		{"interrupted first control", "base_after_transition", true, "", model.StageIncomplete, model.ReasonInterrupted},
+		{"interrupted second control", "base_with_candidate", true, "", model.StageIncomplete, model.ReasonInterrupted},
+		{"base exited", "base_after_transition", false, "base", model.StageFail, model.ReasonBaseLostReadiness},
+		{"base healthy", "base_with_candidate", false, "", model.StagePass, model.ReasonNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runner := &scenarioInspectRunner{exited: tc.exited}
+			base := components.Instance{Role: "base", Container: "base", Component: config.Component{
+				Name: "api", Run: config.ComponentRun{Readiness: config.Readiness{Type: "docker-health"}},
+			}}
+			if tc.interrupt {
+				runner.cancel = cancel
+				base.Component.Run.Readiness = config.Readiness{Type: "http", Path: "/ready"}
+				base.Endpoint = &components.Endpoint{Host: "127.0.0.1", Port: 1, Scheme: "http"}
+			}
+			docker := dockerops.New(runner)
+			session, err := artifacts.NewSession(t.TempDir(), "bl-base-control", 4096, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			e := execution{
+				owner:   &Orchestrator{docker: docker, components: components.New(docker)},
+				session: session,
+				base:    []components.Instance{base},
+				shared:  compose.Environment{ContainerIDs: map[string]string{"db": "shared"}},
+			}
+
+			if got := e.checkBase(ctx, tc.stage); got != tc.want {
+				t.Fatalf("base readiness outcome = %s, want %s", got, tc.want)
+			}
+			if len(e.stages) != 1 || e.stages[0].Outcome != tc.want || len(e.stages[0].ReasonCodes) != 1 || e.stages[0].ReasonCodes[0] != tc.reason {
+				t.Fatalf("expected %s with %s, got %+v", tc.want, tc.reason, e.stages)
+			}
+			if tc.interrupt {
+				result := verdicts.Classify(e.evidence)
+				for _, verdict := range []model.Verdict{result.Mixed, result.Rollback} {
+					if verdict.Status != model.VerdictInconclusive || len(verdict.ReasonCodes) != 1 || verdict.ReasonCodes[0] != model.ReasonInterrupted {
+						t.Fatalf("expected INCONCLUSIVE with INTERRUPTED, got %+v", verdict)
+					}
+				}
+			}
+		})
+	}
+}

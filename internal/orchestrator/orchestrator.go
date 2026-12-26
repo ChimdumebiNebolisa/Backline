@@ -203,12 +203,12 @@ func (e *execution) runLifecycle(ctx context.Context) {
 	}
 	e.evidence.TransitionPassed = true
 	e.enter(StateBaseControl)
-	baseUsable, baseCheckOperational := e.checkBase(ctx, "base_after_transition")
-	if baseCheckOperational {
-		e.controls["base_after_transition"] = model.StageError
-		e.addUncertainty(model.ReasonOrchestrationError, true, true)
+	baseCheck := e.checkBase(ctx, "base_after_transition")
+	if baseCheck == model.StageError || baseCheck == model.StageIncomplete {
+		e.controls["base_after_transition"] = baseCheck
 		return
 	}
+	baseUsable := baseCheck == model.StagePass
 	if baseUsable {
 		scenarios := workloads.GroupScenarios(e.preparation.Config.Workloads.Controls.BaseAfterTransition, e.preparation.Config.Workloads.Baseline, "base")
 		control := e.runScenarioStage(ctx, "base_after_transition_control", scenarios, "mixed")
@@ -251,13 +251,12 @@ func (e *execution) runLifecycle(ctx context.Context) {
 		return
 	}
 	e.enter(StateMixedControl)
-	secondBaseUsable, secondBaseOperational := e.checkBase(ctx, "base_with_candidate")
-	if secondBaseOperational {
-		e.controls["base_with_candidate_running"] = model.StageError
-		e.addUncertainty(model.ReasonOrchestrationError, len(e.evidence.MixedFailureReasons) == 0, true)
+	secondBaseCheck := e.checkBase(ctx, "base_with_candidate")
+	if secondBaseCheck == model.StageError || secondBaseCheck == model.StageIncomplete {
+		e.controls["base_with_candidate_running"] = secondBaseCheck
 		return
 	}
-	if baseUsable && secondBaseUsable {
+	if baseUsable && secondBaseCheck == model.StagePass {
 		baseControl := workloads.GroupScenarios(e.preparation.Config.Workloads.Controls.BaseWithCandidateRunning, e.preparation.Config.Workloads.Baseline, "base")
 		baseControlExecution := e.runScenarioStage(ctx, "base_with_candidate_control", baseControl, "mixed")
 		e.evidence.BaseWithCandidatePassed = baseControlExecution.Passed

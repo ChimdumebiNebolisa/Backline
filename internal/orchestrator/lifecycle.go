@@ -294,25 +294,38 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 	return execution
 }
 
-func (e *execution) checkBase(ctx context.Context, stage string) (bool, bool) {
+func (e *execution) checkBase(ctx context.Context, stage string) model.StageOutcome {
 	started := time.Now()
-	if err := e.sharedHealth(ctx); err != nil {
-		e.addOperational(stage, err)
-		e.addStage(stage, model.StageError, model.ReasonSharedEnvironmentFailed, "", started)
-		return false, true
+	sharedErr := e.sharedHealth(ctx)
+	var readinessErr error
+	if sharedErr == nil && ctx.Err() == nil {
+		readinessErr = e.owner.components.Check(ctx, e.base)
 	}
-	if err := e.owner.components.Check(ctx, e.base); err != nil {
+	mixedUnfinished := len(e.evidence.MixedFailureReasons) == 0
+	if ctx.Err() != nil {
+		e.addUncertainty(model.ReasonInterrupted, mixedUnfinished, true)
+		e.addStage(stage, model.StageIncomplete, model.ReasonInterrupted, "base readiness check canceled", started)
+		return model.StageIncomplete
+	}
+	if sharedErr != nil {
+		e.addOperational(stage, sharedErr)
+		e.addUncertainty(model.ReasonOrchestrationError, mixedUnfinished, true)
+		e.addStage(stage, model.StageError, model.ReasonSharedEnvironmentFailed, "", started)
+		return model.StageError
+	}
+	if readinessErr != nil {
 		e.captureInspect(ctx, e.base, stage)
-		if components.IsOperational(err) {
-			e.addOperational(stage, err)
-			e.addStage(stage, model.StageError, model.ReasonOrchestrationError, err.Error(), started)
-			return false, true
+		if components.IsOperational(readinessErr) {
+			e.addOperational(stage, readinessErr)
+			e.addUncertainty(model.ReasonOrchestrationError, mixedUnfinished, true)
+			e.addStage(stage, model.StageError, model.ReasonOrchestrationError, readinessErr.Error(), started)
+			return model.StageError
 		}
-		e.addStage(stage, model.StageFail, model.ReasonBaseLostReadiness, err.Error(), started)
-		return false, false
+		e.addStage(stage, model.StageFail, model.ReasonBaseLostReadiness, readinessErr.Error(), started)
+		return model.StageFail
 	}
 	e.addStage(stage, model.StagePass, model.ReasonNone, "", started)
-	return true, false
+	return model.StagePass
 }
 
 func (e *execution) runRollback(ctx context.Context) {
