@@ -528,11 +528,13 @@ func (e *execution) registerRunLabeledResources() {
 }
 
 func manualLabeledCleanup(kind, label string) string {
-	list := "docker " + kind + " ls --quiet --filter \"label=" + label + "\""
+	list := "docker " + kind + " ls"
 	remove := "docker " + kind + " rm --force"
 	if kind == "container" {
+		list += " --all"
 		remove = "docker rm --force --volumes"
 	}
+	list += " --quiet --filter \"label=" + label + "\""
 	if filepath.Separator == '\\' {
 		return "$backlineIds = " + list + "; if ($backlineIds) { " + remove + " $backlineIds }"
 	}

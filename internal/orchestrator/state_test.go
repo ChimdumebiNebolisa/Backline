@@ -81,10 +81,19 @@ func TestVerboseProcessOutputIsRedacted(t *testing.T) {
 }
 
 func TestRunLabelCleanupCommandIsResourceSpecific(t *testing.T) {
-	for _, kind := range []string{"container", "image"} {
-		command := manualLabeledCleanup(kind, "dev.backline.run_id=bl-test")
-		if !strings.Contains(command, "label=dev.backline.run_id=bl-test") || !strings.Contains(command, "docker "+kind+" ls") {
-			t.Fatalf("%s cleanup command=%q", kind, command)
-		}
+	for _, test := range []struct {
+		kind   string
+		list   string
+		remove string
+	}{
+		{"container", `docker container ls --all --quiet --filter "label=dev.backline.run_id=bl-test"`, "docker rm --force --volumes"},
+		{"image", `docker image ls --quiet --filter "label=dev.backline.run_id=bl-test"`, "docker image rm --force"},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			command := manualLabeledCleanup(test.kind, "dev.backline.run_id=bl-test")
+			if !strings.Contains(command, test.list) || !strings.Contains(command, test.remove) {
+				t.Fatalf("cleanup command = %q, want list %q and removal %q", command, test.list, test.remove)
+			}
+		})
 	}
 }
