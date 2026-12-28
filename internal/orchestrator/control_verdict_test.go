@@ -55,6 +55,18 @@ func TestScenarioFailureAttribution(t *testing.T) {
 			classification: "rollback", workloadFails: true, sharedStops: true, want: model.VerdictInconclusive,
 		},
 		{
+			name: "candidate exits during coexistence after shared service stops", stage: "coexistence",
+			classification: "mixed", exitedRole: "candidate", sharedStops: true, want: model.VerdictInconclusive,
+		},
+		{
+			name: "base exits during rollback after shared service stops", stage: "rollback",
+			classification: "rollback", exitedRole: "base", sharedStops: true, want: model.VerdictInconclusive,
+		},
+		{
+			name: "base exits during rollback with healthy shared service", stage: "rollback",
+			classification: "rollback", exitedRole: "base", want: model.VerdictFail,
+		},
+		{
 			name: "rollback workload fails with healthy shared service", stage: "rollback",
 			classification: "rollback", workloadFails: true, want: model.VerdictFail,
 		},

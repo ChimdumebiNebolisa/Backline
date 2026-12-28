@@ -218,24 +218,13 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 		if result.Outcome != model.StagePass {
 			execution.Passed = false
 			if result.Outcome == model.StageFail {
-				mixed, rollback := classification == "mixed", classification == "rollback"
-				if mixed || rollback {
-					// Shared services may have lost health while the workload ran.
-					if err := e.sharedHealth(ctx); err != nil {
-						if ctx.Err() != nil {
-							execution.Incomplete = true
-						} else {
-							e.addOperational(stage, err)
-							e.addUncertainty(model.ReasonSharedEnvironmentFailed, mixed, rollback)
-							execution.OperationalFailure = true
-						}
-						break
-					}
+				if !e.checkSharedHealthForVerdict(ctx, stage, classification, &execution) {
+					break
 				}
 				execution.ProjectFailure = true
-				if mixed {
+				if classification == "mixed" {
 					e.evidence.MixedFailureReasons = append(e.evidence.MixedFailureReasons, stageReason(stage))
-				} else if rollback {
+				} else if classification == "rollback" {
 					e.evidence.RollbackFailureReasons = append(e.evidence.RollbackFailureReasons, stageReason(stage))
 				}
 			}
@@ -261,6 +250,9 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 				e.addOperational(stage, err)
 				execution.OperationalFailure = true
 			} else {
+				if !e.checkSharedHealthForVerdict(ctx, stage, classification, &execution) {
+					break
+				}
 				execution.ProjectFailure = true
 				failure, identified := components.AsComponentFailure(err)
 				switch {
@@ -292,6 +284,26 @@ func (e *execution) runScenarioStage(ctx context.Context, stage string, scenario
 	}
 	e.addStage(stage, outcome, reason, "", started)
 	return execution
+}
+
+// Recheck the shared services before using a scenario failure as compatibility evidence.
+func (e *execution) checkSharedHealthForVerdict(ctx context.Context, stage, classification string, result *stageExecution) bool {
+	mixed, rollback := classification == "mixed", classification == "rollback"
+	if !mixed && !rollback {
+		return true
+	}
+	err := e.sharedHealth(ctx)
+	if err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		result.Incomplete = true
+	} else {
+		e.addOperational(stage, err)
+		e.addUncertainty(model.ReasonSharedEnvironmentFailed, mixed, rollback)
+		result.OperationalFailure = true
+	}
+	return false
 }
 
 func (e *execution) checkBase(ctx context.Context, stage string) model.StageOutcome {
