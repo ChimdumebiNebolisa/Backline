@@ -353,6 +353,19 @@ func (e *execution) runRollback(ctx context.Context) {
 	e.addStage("candidate_stop", model.StagePass, model.ReasonNone, "", stopStarted)
 	e.emit("CANDIDATE_STOPPED", "rollback", map[string]any{})
 	e.emit("ROLLBACK_MODE_SELECTED", "rollback", map[string]any{"mode": e.evidence.RollbackMode})
+	sharedCheckStarted := time.Now()
+	sharedErr := e.sharedHealth(ctx)
+	if ctx.Err() != nil {
+		e.addUncertainty(model.ReasonInterrupted, false, true)
+		e.addStage("rollback", model.StageIncomplete, model.ReasonInterrupted, "rollback shared-service check canceled", sharedCheckStarted)
+		return
+	}
+	if sharedErr != nil {
+		e.addOperational("rollback", sharedErr)
+		e.addUncertainty(model.ReasonSharedEnvironmentFailed, false, true)
+		e.addStage("rollback", model.StageError, model.ReasonSharedEnvironmentFailed, sharedErr.Error(), sharedCheckStarted)
+		return
+	}
 	rollbackHooksPassed := e.runHooks(ctx, "rollback_hooks", e.preparation.Config.Lifecycle.Rollback, model.ReasonRollbackHookFailed, true)
 	if rollbackHooksPassed {
 		e.evidence.RollbackHooksCompleted = true
