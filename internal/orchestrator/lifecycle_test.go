@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/ChimdumebiNebolisa/Backline/internal/compose"
 	"github.com/ChimdumebiNebolisa/Backline/internal/config"
 	"github.com/ChimdumebiNebolisa/Backline/internal/dockerops"
+	"github.com/ChimdumebiNebolisa/Backline/internal/hooks"
 	"github.com/ChimdumebiNebolisa/Backline/internal/model"
 	"github.com/ChimdumebiNebolisa/Backline/internal/preflight"
 	processrun "github.com/ChimdumebiNebolisa/Backline/internal/process"
@@ -25,6 +27,7 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		inspection        string
 		inspectErr        error
 		sharedUnhealthy   bool
+		outageAtEntry     bool
 		sharedInspectErr  error
 		cutoverIncomplete bool
 		trafficIncomplete bool
@@ -41,6 +44,11 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		{
 			name: "fresh base exited", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
 			status: model.VerdictFail, reason: model.ReasonBaseRestartFailed,
+		},
+		{
+			name: "shared service already stopped when rollback begins", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
+			sharedUnhealthy: true, outageAtEntry: true,
+			status: model.VerdictInconclusive, reason: model.ReasonSharedEnvironmentFailed,
 		},
 		{
 			name: "fresh base exited after shared service stopped", inspection: `[{"State":{"Running":false,"ExitCode":1}}]`,
@@ -76,24 +84,27 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			docker := dockerops.New(&rollbackReadinessRunner{
-				inspect: func(container string) ([]byte, error) {
-					if container == "shared-db" {
+			runner := &rollbackReadinessRunner{}
+			runner.inspect = func(container string) ([]byte, error) {
+				if container == "shared-db" {
+					if test.outageAtEntry || runner.createdBase {
 						if test.sharedInspectErr != nil {
 							return nil, test.sharedInspectErr
 						}
 						if test.sharedUnhealthy {
 							return []byte(`[{"State":{"Running":false}}]`), nil
 						}
-						return []byte(`[{"State":{"Running":true,"Health":{"Status":"healthy"}}}]`), nil
 					}
-					if test.cancel {
-						cancel()
-					}
-					return []byte(test.inspection), test.inspectErr
-				},
-			})
-			session, err := artifacts.NewSession(t.TempDir(), "bl-test", 4096, nil)
+					return []byte(`[{"State":{"Running":true,"Health":{"Status":"healthy"}}}]`), nil
+				}
+				if test.cancel {
+					cancel()
+				}
+				return []byte(test.inspection), test.inspectErr
+			}
+			docker := dockerops.New(runner)
+			root := t.TempDir()
+			session, err := artifacts.NewSession(root, "bl-test", 4096, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,6 +123,18 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 				machine:   &StateMachine{current: StateRollback},
 				shared:    compose.Environment{ContainerIDs: map[string]string{"db": "shared-db"}},
 			}
+			if test.outageAtEntry {
+				command, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.hooks = hooks.New(processrun.NewRunner(), docker)
+				e.preparation.BaseWorktree = root
+				e.preparation.Config.Lifecycle.Rollback = []config.Hook{{
+					Name: "prepare", Revision: "base", Runner: config.HookRunner{Type: "host"},
+					Command: []string{command, "-test.run=^$"}, TimeoutSeconds: 20,
+				}}
+			}
 			e.evidence.CandidateOnlyCompleted = !test.cutoverIncomplete
 			e.evidence.CandidateTrafficCompleted = !test.trafficIncomplete
 			e.evidence.CandidateMutationRan = !test.mutationMissing
@@ -123,6 +146,9 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 			wantReasons = append(wantReasons, test.reason)
 
 			e.runRollback(ctx)
+			if test.outageAtEntry && (runner.createdBase || e.evidence.RollbackHooksCompleted) {
+				t.Fatalf("rollback started dependent work during the outage (hook=%t base=%t)", e.evidence.RollbackHooksCompleted, runner.createdBase)
+			}
 			result := verdicts.Classify(e.evidence)
 			got := result.Rollback
 			if got.Status != test.status || !slices.Equal(got.ReasonCodes, wantReasons) {
@@ -136,12 +162,14 @@ func TestRollbackFreshBaseReadinessVerdict(t *testing.T) {
 }
 
 type rollbackReadinessRunner struct {
-	inspect func(container string) ([]byte, error)
+	inspect     func(container string) ([]byte, error)
+	createdBase bool
 }
 
 func (r *rollbackReadinessRunner) Run(_ context.Context, cmd processrun.Command) processrun.Result {
 	result := processrun.Result{Launched: true}
 	if cmd.Args[0] == "create" {
+		r.createdBase = true
 		result.Stdout = []byte("fresh-base")
 	}
 	return result
