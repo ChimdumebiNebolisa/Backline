@@ -57,14 +57,23 @@ func classifyMixed(evidence Evidence) model.Verdict {
 }
 
 func classifyRollback(evidence Evidence) model.Verdict {
+	candidateTrafficEstablished := evidence.CandidateOnlyCompleted && evidence.CandidateTrafficCompleted && evidence.CandidateMutationRan
 	if reasons := uniqueReasons(evidence.RollbackFailureReasons); len(reasons) > 0 {
-		message := "The base revision failed against state left by candidate cutover and traffic."
-		if evidence.RollbackMode == model.RollbackPrepared {
+		prepared := evidence.RollbackMode == model.RollbackPrepared
+		var message string
+		switch {
+		case candidateTrafficEstablished && prepared:
 			message = "The configured rollback procedure failed after candidate cutover and traffic."
+		case candidateTrafficEstablished:
+			message = "The base revision failed against state left by candidate cutover and traffic."
+		case prepared:
+			message = "The configured rollback procedure failed. Candidate cutover or mutating traffic evidence was incomplete."
+		default:
+			message = "The base revision failed during rollback verification. Candidate cutover or mutating traffic evidence was incomplete."
 		}
 		return model.Verdict{Status: model.VerdictFail, ReasonCodes: reasons, Message: message}
 	}
-	if evidence.CandidateStarted && evidence.CandidateControlPassed && evidence.CandidateOnlyCompleted && evidence.CandidateTrafficCompleted && evidence.CandidateMutationRan && evidence.RollbackHooksCompleted && evidence.FreshBaseStarted && evidence.RollbackChecksCompleted {
+	if evidence.CandidateStarted && evidence.CandidateControlPassed && candidateTrafficEstablished && evidence.RollbackHooksCompleted && evidence.FreshBaseStarted && evidence.RollbackChecksCompleted {
 		message := "The base revision passed the configured rollback checks directly against state left by candidate cutover and traffic."
 		if evidence.RollbackMode == model.RollbackPrepared {
 			message = "The base revision passed the configured rollback checks after candidate cutover, traffic, and the configured rollback preparation."
