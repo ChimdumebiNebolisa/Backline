@@ -1591,11 +1591,11 @@ After a valid baseline and candidate state-changing execution, Backline directly
 - a rollback scenario launched and failed;
 - a required base component failed during rollback verification.
 
-Required wording for raw rollback:
+Required wording for raw rollback with complete candidate cutover and mutating traffic evidence:
 
 > The base revision failed against state left by candidate cutover and traffic.
 
-Required wording for prepared rollback:
+Required wording for prepared rollback with complete candidate cutover and mutating traffic evidence:
 
 > The configured rollback procedure failed after candidate cutover and traffic.
 
@@ -1613,7 +1613,7 @@ Examples:
 - the shared environment or orchestration became unavailable;
 - the run was interrupted.
 
-A directly observed rollback failure takes precedence over earlier uncertainty and remains `FAIL`.
+A directly observed rollback failure takes precedence over earlier uncertainty and remains `FAIL`. If candidate-only cutover or representative mutating traffic evidence is incomplete, the failure message describes the observed rollback failure and states that the candidate evidence was incomplete.
 
 ### 19.3 Required reason codes
 

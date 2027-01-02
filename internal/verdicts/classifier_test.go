@@ -103,16 +103,67 @@ func TestDirectRollbackFailureSurvivesIncompleteTraffic(t *testing.T) {
 	}
 }
 
-func TestDirectRollbackFailureBeforeCandidateMutationRemainsFailure(t *testing.T) {
-	evidence := completeEvidence()
-	evidence.CandidateOnlyCompleted = false
-	evidence.CandidateTrafficCompleted = false
-	evidence.CandidateMutationRan = false
-	evidence.RollbackUncertaintyReasons = []model.ReasonCode{model.ReasonCandidateOnlyHookFailed}
-	evidence.RollbackFailureReasons = []model.ReasonCode{model.ReasonRollbackScenarioFailed}
-	result := Classify(evidence)
-	if result.Rollback.Status != model.VerdictFail || result.ExitCode != model.ExitCompatibilityFail {
-		t.Fatalf("result=%#v", result)
+func TestDirectRollbackFailureDescribesCandidateEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mode   model.RollbackMode
+		mutate func(*Evidence)
+		want   string
+	}{
+		{
+			name: "raw with complete evidence", mode: model.RollbackRaw,
+			want: "The base revision failed against state left by candidate cutover and traffic.",
+		},
+		{
+			name: "prepared with complete evidence", mode: model.RollbackPrepared,
+			want: "The configured rollback procedure failed after candidate cutover and traffic.",
+		},
+		{
+			name: "raw after failed cutover", mode: model.RollbackRaw,
+			mutate: func(e *Evidence) {
+				e.CandidateOnlyCompleted = false
+				e.CandidateTrafficCompleted = false
+				e.CandidateMutationRan = false
+				e.RollbackUncertaintyReasons = []model.ReasonCode{model.ReasonCandidateOnlyHookFailed}
+			},
+			want: "The base revision failed during rollback verification. Candidate cutover or mutating traffic evidence was incomplete.",
+		},
+		{
+			name: "prepared after partial traffic", mode: model.RollbackPrepared,
+			mutate: func(e *Evidence) {
+				e.CandidateTrafficCompleted = false
+				e.RollbackUncertaintyReasons = []model.ReasonCode{model.ReasonCandidateTrafficIncomplete}
+			},
+			want: "The configured rollback procedure failed. Candidate cutover or mutating traffic evidence was incomplete.",
+		},
+		{
+			name: "raw without a mutating scenario", mode: model.RollbackRaw,
+			mutate: func(e *Evidence) {
+				e.CandidateMutationRan = false
+				e.RollbackUncertaintyReasons = []model.ReasonCode{model.ReasonNoCandidateMutationScenarioRan}
+			},
+			want: "The base revision failed during rollback verification. Candidate cutover or mutating traffic evidence was incomplete.",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			evidence := completeEvidence()
+			evidence.RollbackMode = test.mode
+			reason := model.ReasonRollbackScenarioFailed
+			evidence.RollbackFailureReasons = []model.ReasonCode{reason}
+			if test.mutate != nil {
+				test.mutate(&evidence)
+			}
+			result := Classify(evidence)
+			if result.Rollback.Status != model.VerdictFail || result.ExitCode != model.ExitCompatibilityFail {
+				t.Fatalf("result=%#v", result)
+			}
+			if len(result.Rollback.ReasonCodes) != 1 || result.Rollback.ReasonCodes[0] != reason {
+				t.Fatalf("rollback reasons=%v, want only %s", result.Rollback.ReasonCodes, reason)
+			}
+			if result.Rollback.Message != test.want {
+				t.Fatalf("rollback message=%q, want %q", result.Rollback.Message, test.want)
+			}
+		})
 	}
 }
 
